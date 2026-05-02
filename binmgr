@@ -332,6 +332,22 @@ def ensure_debug_alias(canonical_debug_file, alias_path, mode):
     print(f"Created debug alias: {alias_path} -> {relative_target}")
 
 
+def copy_debug_file(debuginfo_path, canonical_debug_file):
+    if canonical_debug_file.exists():
+        existing_build_id = get_build_id(canonical_debug_file)
+        incoming_build_id = get_build_id(debuginfo_path)
+        if existing_build_id and existing_build_id == incoming_build_id:
+            print(f"Reusing existing debug info: {canonical_debug_file}")
+            return
+
+    temp_path = canonical_debug_file.with_name(f".{canonical_debug_file.name}.tmp")
+    if temp_path.exists() or temp_path.is_symlink():
+        temp_path.unlink()
+    shutil.copy2(debuginfo_path, temp_path)
+    os.replace(temp_path, canonical_debug_file)
+    print(f"Copied debug info from {debuginfo_path} to {canonical_debug_file}")
+
+
 def add_debuglink_if_missing(lib_file, debug_file):
     if get_gnu_debuglink(lib_file):
         return
@@ -341,8 +357,7 @@ def add_debuglink_if_missing(lib_file, debug_file):
 
 def install_debug_info(libs_path, lib_file, debuginfo_path, debuglink_mode):
     canonical_debug_file = libs_path / f"{lib_file.name}.debug"
-    print(f"Copying debug info from {debuginfo_path} to {canonical_debug_file}")
-    shutil.copy2(debuginfo_path, canonical_debug_file)
+    copy_debug_file(debuginfo_path, canonical_debug_file)
 
     alias_path = debuglink_alias_target(libs_path, lib_file, canonical_debug_file)
     ensure_debug_alias(canonical_debug_file, alias_path, debuglink_mode)
