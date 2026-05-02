@@ -2,397 +2,331 @@
 
 import argparse
 import os
-import subprocess
-import sys
-import tempfile
 import re
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+
+DEFAULT_DEBUGINFOD_URLS = "http://debuginfod.ubuntu.com"
+ELF_MAGIC = b"\x7fELF"
+
 
 def create_parser():
     """Create the argument parser with all subcommands."""
     parser = argparse.ArgumentParser(
-        description='''
+        description="""
 Binary Manager (binmgr) - Tool for managing binary dependencies in containerized environments
-        
-This tool helps extract shared libraries from containers, download debug information, 
+
+This tool helps extract shared libraries from containers, download debug information,
 and patch binaries to use the extracted libraries.
-        
-Detailed description:
-- binmgr helps with extracting shared libraries from container environments
-- It can download debug information for these libraries
-- It can patch binaries to use the extracted libraries
-- It is designed to be used by AI systems to handle binary compatibility issues
 
 Usage:
   binmgr get-from-container [--container=docker|podman] --dockerfile=PATH --binary=PATH
   binmgr get-debuginfo --libs=PATH
   binmgr patchelf --binary=PATH --lib=PATH
   binmgr --help
-        ''',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    subparsers = parser.add_subparsers(dest='command', help='Subcommands')
-    
-    # get-from-container subcommand
+    subparsers = parser.add_subparsers(dest="command", help="Subcommands")
+
     get_from_container_parser = subparsers.add_parser(
-        'get-from-container',
-        help='Extract shared libraries from a container',
-        description='''
+        "get-from-container",
+        help="Extract shared libraries from a container",
+        description="""
 Creates a temporary container, copies a binary to it, runs ldd to find dependencies,
 and copies those dependencies back to the host.
 
-Process:
-1. Creates temporary container using specified container engine (docker/podman)
-2. Copies the binary to the container's /tmp directory
-3. Runs 'ldd' on the binary to find dependencies
-4. Parses the ldd output which looks like:
-   linux-vdso.so.1 (0x000071e3645a9000)
-   libstdc++.so.6 => /usr/lib/libstdc++.so.6.0.123 (0x000071e3642c7000)
-   ...
-5. Copies each dependency from container to host './libs' directory
-   - Libraries are renamed to match the soname (without version suffix)
-   - Example: /usr/lib/libstdc++.so.6.0.123 -> ./libs/libstdc++.so.6
-6. Removes the temporary container and image
-
 Example:
   binmgr get-from-container --container=docker --dockerfile=./Dockerfile --binary=/path/to/bin
-        ''',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    get_from_container_parser.add_argument('--container', choices=['docker', 'podman'], default='docker',
-                                help='Container engine to use (docker or podman)')
-    get_from_container_parser.add_argument('--dockerfile', required=True,
-                                          help='Path to Dockerfile to build container from')
-    get_from_container_parser.add_argument('--binary', required=True,
-                                         help='Path to binary to analyze')
-    
-    # get-debuginfo subcommand
+    get_from_container_parser.add_argument(
+        "--container",
+        choices=["docker", "podman"],
+        default="docker",
+        help="Container engine to use (docker or podman)",
+    )
+    get_from_container_parser.add_argument("--dockerfile", required=True, help="Path to Dockerfile to build")
+    get_from_container_parser.add_argument("--binary", required=True, help="Path to binary to analyze")
+
     get_debuginfo_parser = subparsers.add_parser(
-        'get-debuginfo',
-        help='Download debug information for libraries',
-        description='''
+        "get-debuginfo",
+        help="Download debug information for libraries",
+        description="""
 Downloads debug information for shared libraries using debuginfod-find.
-
-Process:
-1. Sets DEBUGINFOD_URLS="http://debuginfod.ubuntu.com" environment variable
-2. For each library in the specified directory, runs:
-   $ debuginfod-find debuginfo /path/to/lib
-   which produces output like:
-   /home/user/.cache/debuginfod_client/0b707b217b15b106c25fe51df3724b25848310c0/debuginfo
-3. Copies debug info to the same directory with .debug suffix
-   Example: libc.so.6 -> libc.so.6.debug
-4. Links original library with debug info using:
-   $ objcopy --add-gnu-debuglink=libs/libc.so.6.debug libs/libc.so.6
-
-If debuginfod-find fails with "Server query failed: No such file or directory",
-the error is ignored and the process continues with the next library.
 
 Example:
   binmgr get-debuginfo --libs ./libs
-        ''',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    get_debuginfo_parser.add_argument('--libs', required=True,
-                                    help='Path to libraries directory')
-    
-    # patchelf subcommand
-    patchelf_parser = subparsers.add_parser(
-        'patchelf',
-        help='Patch binary to use extracted libraries',
-        description='''
-Patches binary to use extracted libraries.
+    get_debuginfo_parser.add_argument("--libs", required=True, help="Path to libraries directory")
 
-Process:
-1. Uses patchelf --set-rpath to set runtime path to the libraries directory:
-   $ patchelf --set-rpath /path/to/libs /path/to/binary
-2. Finds dynamic loader (ld-*.so.*) in the libraries directory
-3. Uses patchelf --set-interpreter to set dynamic loader:
-   $ patchelf --set-interpreter /path/to/libs/ld-linux-x86-64.so.2 /path/to/binary
+    patchelf_parser = subparsers.add_parser(
+        "patchelf",
+        help="Patch binary to use extracted libraries",
+        description="""
+Patches a binary to use extracted libraries by setting RPATH and the dynamic loader.
 
 Example:
   binmgr patchelf --binary /path/to/bin --lib ./libs
-        ''',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    patchelf_parser.add_argument('--binary', required=True,
-                               help='Path to binary to patch')
-    patchelf_parser.add_argument('--lib', required=True,
-                               help='Path to libraries directory')
-    
+    patchelf_parser.add_argument("--binary", required=True, help="Path to binary to patch")
+    patchelf_parser.add_argument("--lib", required=True, help="Path to libraries directory")
+
     return parser
 
+
 def run_command(cmd, check=True, env=None):
-    """Run a command and return its output."""
-    try:
-        print(f"Running command: {' '.join(cmd)}")
-        result = subprocess.run(cmd, check=check, text=True, capture_output=True, env=env)
-        return result.stdout
-    except subprocess.CalledProcessError as e:
-        print(f"Error executing command: {' '.join(cmd)}")
-        print(f"Error output: {e.stderr}")
+    """Run a command and return stdout on success."""
+    print(f"Running command: {' '.join(str(part) for part in cmd)}")
+    result = subprocess.run(cmd, check=False, text=True, capture_output=True, env=env)
+    if result.returncode != 0:
         if check:
+            print(f"Error executing command: {' '.join(str(part) for part in cmd)}")
+            print(f"Error output: {result.stderr}")
             sys.exit(1)
-        return e.stderr
+        return result.stdout + result.stderr
+    return result.stdout
+
 
 def ensure_directory(directory):
     """Ensure a directory exists."""
     os.makedirs(directory, exist_ok=True)
     return directory
 
+
+def require_directory(path, label):
+    resolved = Path(path).absolute()
+    if not resolved.exists() or not resolved.is_dir():
+        print(f"Error: {label} {path} does not exist")
+        sys.exit(1)
+    return resolved
+
+
+def is_elf_file(path):
+    if not path.is_file() or path.name.endswith(".debug"):
+        return False
+    try:
+        with path.open("rb") as handle:
+            return handle.read(len(ELF_MAGIC)) == ELF_MAGIC
+    except OSError:
+        return False
+
+
+def iter_library_files(libs_path):
+    return sorted((path for path in libs_path.iterdir() if is_elf_file(path)), key=lambda path: path.name)
+
+
+def is_loader_name(name):
+    return name.startswith("ld-") or name.startswith("ld.")
+
+
+def is_patchable_shared_object(path):
+    name = path.name
+    if not path.is_file() or name.endswith(".debug") or is_loader_name(name):
+        return False
+    return name.endswith(".so") or ".so." in name
+
+
+def parse_ldd_library(line):
+    match = re.search(r"(\S+) => (/\S+)", line)
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def parse_ldd_loader(line):
+    direct = re.search(r"(/\S+/ld-[^( ]+)", line)
+    if direct:
+        return os.path.basename(direct.group(1)), direct.group(1)
+
+    linked = re.search(r"(/\S+/ld-\S+) => (/\S+)", line)
+    if linked:
+        return os.path.basename(linked.group(1)), linked.group(2)
+
+    return None
+
+
+def copy_from_container(container_engine, container_name, source_path, dest_path):
+    run_command([container_engine, "cp", f"{container_name}:{source_path}", str(dest_path)])
+    print(f"Copied: {source_path} -> {dest_path}")
+
+
+def find_dynamic_loader(container_engine, container_name):
+    find_cmd = [
+        container_engine,
+        "exec",
+        container_name,
+        "find",
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "-name",
+        "ld-linux*.so*",
+        "-o",
+        "-name",
+        "ld.so*",
+    ]
+    output = run_command(find_cmd, check=False)
+    for path in output.splitlines():
+        basename = os.path.basename(path)
+        if path and is_loader_name(basename):
+            return basename, path
+    return None
+
+
+def find_loader_in_libs(libs_path):
+    for lib_file in iter_library_files(libs_path):
+        if is_loader_name(lib_file.name) and "so" in lib_file.name:
+            return lib_file
+    return None
+
+
 def get_from_container(args):
-    """Extract shared libraries from a container.
-    
-    This command creates a temporary container from the specified Dockerfile,
-    copies a binary to it, runs ldd to find dependencies, and copies those
-    dependencies back to the host.
-    """
+    """Extract shared libraries from a container."""
     container_engine = args.container
     dockerfile_path = args.dockerfile
     binary_path = args.binary
-    
-    # Create libs directory
-    libs_dir = ensure_directory("./libs")
-    
-    # Get the directory of the Dockerfile
-    dockerfile_dir = os.path.dirname(os.path.abspath(dockerfile_path))
-    if not dockerfile_dir:
-        dockerfile_dir = "."
-    
-    # Generate a unique image and container name
+    libs_dir = Path(ensure_directory("./libs"))
+
+    dockerfile_dir = os.path.dirname(os.path.abspath(dockerfile_path)) or "."
     binary_basename = os.path.basename(binary_path)
     image_name = f"binmgr-temp-{binary_basename}-{os.getpid()}"
     container_name = f"{image_name}-container"
-    
-    # Build the container at the Dockerfile location
-    build_cmd = [container_engine, "build", "-t", image_name, "-f", dockerfile_path, dockerfile_dir]
-    run_command(build_cmd)
-        
-    # Run the container
-    run_cmd = [container_engine, "run", "--name", container_name, "-d", image_name, "sleep", "3600"]
-    run_command(run_cmd)
-    
+
+    run_command([container_engine, "build", "-t", image_name, "-f", dockerfile_path, dockerfile_dir])
+    run_command([container_engine, "run", "--name", container_name, "-d", image_name, "sleep", "3600"])
+
     try:
-        # Copy binary to container
         container_binary_path = f"/tmp/{binary_basename}"
-        copy_to_cmd = [container_engine, "cp", binary_path, f"{container_name}:{container_binary_path}"]
-        run_command(copy_to_cmd)
-        
-        # Make binary executable in container
-        chmod_cmd = [container_engine, "exec", container_name, "chmod", "+x", container_binary_path]
-        run_command(chmod_cmd)
-        
-        # Run ldd in container
-        ldd_cmd = [container_engine, "exec", container_name, "ldd", container_binary_path]
-        ldd_output = run_command(ldd_cmd)
+        run_command([container_engine, "cp", binary_path, f"{container_name}:{container_binary_path}"])
+        run_command([container_engine, "exec", container_name, "chmod", "+x", container_binary_path])
+
+        ldd_output = run_command([container_engine, "exec", container_name, "ldd", container_binary_path])
         print("LDD output:")
         print(ldd_output)
-        
-        # Track if we've found the dynamic loader
+
         ld_found = False
-        
-        # Parse ldd output and copy libraries
         for line in ldd_output.splitlines():
             print(f"Processing line: {line}")
-            
-            # Match libraries with soname => path format (e.g., libstdc++.so.6 => /usr/lib/libstdc++.so.6.0.123)
-            match = re.search(r'(\S+) => (/\S+)', line)
-            if match:
-                soname = match.group(1)  # This is the soname like libstdc++.so.6
-                lib_path = match.group(2)  # This is the full path like /usr/lib/libstdc++.so.6.0.123
-                dest_path = os.path.join(libs_dir, soname)
-                
-                # Copy library from container
-                copy_lib_cmd = [container_engine, "cp", f"{container_name}:{lib_path}", dest_path]
-                run_command(copy_lib_cmd)
-                print(f"Copied library: {lib_path} -> {dest_path}")
-                
-                # Check if this is the dynamic loader
+
+            lib_match = parse_ldd_library(line)
+            if lib_match:
+                soname, lib_path = lib_match
+                copy_from_container(container_engine, container_name, lib_path, libs_dir / soname)
                 if "ld-linux" in lib_path or "ld.so" in lib_path:
                     ld_found = True
                     print(f"Identified dynamic loader: {lib_path}")
-            
-            # Match dynamic loader in format: /lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2
-            ld_match = re.search(r'(/\S+/ld-\S+) => (/\S+)', line)
-            if ld_match:
-                ld_soname = os.path.basename(ld_match.group(1))  # Get just the filename
-                ld_path = ld_match.group(2)
-                dest_path = os.path.join(libs_dir, ld_soname)
-                
-                # Copy loader from container
-                copy_ld_cmd = [container_engine, "cp", f"{container_name}:{ld_path}", dest_path]
-                run_command(copy_ld_cmd)
-                print(f"Copied loader: {ld_path} -> {dest_path}")
+
+            loader_match = parse_ldd_loader(line)
+            if loader_match:
+                ld_soname, ld_path = loader_match
+                copy_from_container(container_engine, container_name, ld_path, libs_dir / ld_soname)
                 ld_found = True
-            
-            # Match dynamic loader in format: /lib64/ld-linux-x86-64.so.2 (0x00007fffe33fe000)
-            ld_direct_match = re.search(r'(/\S+/ld-[^( ]+)', line)
-            if ld_direct_match and not ld_match:  # If not already matched as => format
-                ld_path = ld_direct_match.group(1)
-                ld_soname = os.path.basename(ld_path)
-                dest_path = os.path.join(libs_dir, ld_soname)
-                
-                # Copy loader from container
-                copy_ld_cmd = [container_engine, "cp", f"{container_name}:{ld_path}", dest_path]
-                run_command(copy_ld_cmd)
-                print(f"Copied direct loader: {ld_path} -> {dest_path}")
-                ld_found = True
-        
-        # If we haven't found the dynamic loader yet, try to find it manually
+
         if not ld_found:
             print("Dynamic loader not found in ldd output, trying to find it manually...")
-            find_ld_cmd = [container_engine, "exec", container_name, "find", "/lib", "/lib64", "/usr/lib", "/usr/lib64", "-name", "ld-linux*.so*", "-o", "-name", "ld.so*"]
-            try:
-                find_ld_output = run_command(find_ld_cmd, check=False)
-                for ld_path in find_ld_output.splitlines():
-                    if ld_path and os.path.basename(ld_path).startswith(('ld-', 'ld.')):
-                        ld_soname = os.path.basename(ld_path)
-                        dest_path = os.path.join(libs_dir, ld_soname)
-                        
-                        # Copy loader from container
-                        copy_ld_cmd = [container_engine, "cp", f"{container_name}:{ld_path}", dest_path]
-                        run_command(copy_ld_cmd)
-                        print(f"Manually found and copied loader: {ld_path} -> {dest_path}")
-                        ld_found = True
-                        break
-            except Exception as e:
-                print(f"Error trying to find the dynamic loader manually: {e}")
-                
+            loader = find_dynamic_loader(container_engine, container_name)
+            if loader:
+                ld_soname, ld_path = loader
+                copy_from_container(container_engine, container_name, ld_path, libs_dir / ld_soname)
+                ld_found = True
+
         if not ld_found:
             print("WARNING: Could not find dynamic loader. The patched binary may not work correctly.")
-            print("You may need to manually find and copy the dynamic loader from the container.")
-    
+
     finally:
-        # Remove the container
-        rm_cmd = [container_engine, "rm", "-f", container_name]
-        run_command(rm_cmd)
-        
-        # Remove the image
-        rmi_cmd = [container_engine, "rmi", "-f", image_name]
-        run_command(rmi_cmd)
+        run_command([container_engine, "rm", "-f", container_name])
+        run_command([container_engine, "rmi", "-f", image_name])
 
     print(f"Libraries extracted to {libs_dir}")
 
+
 def get_debuginfo(args):
-    """Download debug information for libraries.
-    
-    This command sets the DEBUGINFOD_URLS environment variable, runs debuginfod-find
-    on each library, and copies the debug info to the same directory.
-    """
-    libs_dir = args.libs
-    libs_path = Path(libs_dir).absolute()
-    
-    if not libs_path.exists() or not libs_path.is_dir():
-        print(f"Error: Directory {libs_dir} does not exist")
-        sys.exit(1)
-    
-    # Set environment variable for debuginfod
+    """Download debug information for libraries."""
+    libs_path = require_directory(args.libs, "Directory")
     env = os.environ.copy()
-    env["DEBUGINFOD_URLS"] = "http://debuginfod.ubuntu.com"
-    print(f"Set DEBUGINFOD_URLS=\"http://debuginfod.ubuntu.com\"")
-    
-    for lib_file in libs_path.iterdir():
-        if not lib_file.is_file() or lib_file.name.endswith('.debug'):
-            continue
-        
-        lib_path = str(lib_file.absolute())
+    env["DEBUGINFOD_URLS"] = DEFAULT_DEBUGINFOD_URLS
+    print(f'Set DEBUGINFOD_URLS="{DEFAULT_DEBUGINFOD_URLS}"')
+
+    for lib_file in iter_library_files(libs_path):
         debug_output_path = libs_path / f"{lib_file.name}.debug"
-        
-        # Run debuginfod-find
-        find_cmd = ["debuginfod-find", "debuginfo", lib_path]
-        debuginfo_output = run_command(find_cmd, check=False, env=env).strip()
-        
+        debuginfo_output = run_command(["debuginfod-find", "debuginfo", str(lib_file)], check=False, env=env).strip()
+
         if "No such file or directory" not in debuginfo_output and debuginfo_output:
-            # Copy debug info
             print(f"Copying debug info from {debuginfo_output} to {debug_output_path}")
             shutil.copy(debuginfo_output, debug_output_path)
-            
-            # Link original library with debug info
-            objcopy_cmd = ["objcopy", "--add-gnu-debuglink", str(debug_output_path), lib_path]
-            run_command(objcopy_cmd)
-            print(f"Added debug link: {lib_path} -> {debug_output_path}")
+            run_command(["objcopy", "--add-gnu-debuglink", str(debug_output_path), str(lib_file)])
+            print(f"Added debug link: {lib_file} -> {debug_output_path}")
         else:
-            print(f"Debug info not found for {lib_path}, skipping")
-    
-    print(f"Debug information processing completed for {libs_dir}")
+            print(f"Debug info not found for {lib_file}, skipping")
+
+    print(f"Debug information processing completed for {libs_path}")
+
 
 def patchelf(args):
-    """Patch binary to use extracted libraries.
-    
-    This command uses patchelf to set the runtime path and interpreter for
-    the specified binary to use the libraries in the specified directory.
-    It also sets the rpath for all shared objects in the libraries directory.
-    """
-    binary_path = args.binary
-    libs_dir = args.lib
-    libs_path = Path(libs_dir).absolute()
-    
-    if not Path(binary_path).exists():
+    """Patch binary and extracted libraries to use the requested runtime."""
+    binary_path = Path(args.binary)
+    libs_path = require_directory(args.lib, "Directory")
+
+    if not binary_path.exists():
         print(f"Error: Binary {binary_path} does not exist")
         sys.exit(1)
-    
-    if not libs_path.exists() or not libs_path.is_dir():
-        print(f"Error: Directory {libs_dir} does not exist")
-        sys.exit(1)
-    
-    # Find dynamic loader in libs directory
-    ld_file = None
-    for lib_file in libs_path.iterdir():
-        if lib_file.name.startswith('ld-') and 'so' in lib_file.name and lib_file.is_file() and not lib_file.name.endswith('.debug'):
-            ld_file = lib_file
-            break
-    
+
+    ld_file = find_loader_in_libs(libs_path)
     if not ld_file:
         print("Error: Dynamic loader not found in libs directory")
         sys.exit(1)
-    
+
     print(f"Found dynamic loader: {ld_file}")
-    
-    # Set rpath for the main binary
-    rpath_cmd = ["patchelf", "--set-rpath", str(libs_path), binary_path]
-    run_command(rpath_cmd)
+
+    run_command(["patchelf", "--set-rpath", str(libs_path), str(binary_path)])
     print(f"Set RPATH of {binary_path} to {libs_path}")
-    
-    # Set interpreter for the main binary
-    interpreter_cmd = ["patchelf", "--set-interpreter", str(ld_file), binary_path]
-    run_command(interpreter_cmd)
+
+    run_command(["patchelf", "--set-interpreter", str(ld_file), str(binary_path)])
     print(f"Set interpreter of {binary_path} to {ld_file}")
-    
-    # Also set rpath for all shared objects in the libs directory
+
     for lib_file in libs_path.iterdir():
-        if lib_file.is_file() and lib_file.name.endswith('.so') or '.so.' in lib_file.name:
-            if lib_file.name.startswith('ld-'):
-                # Skip dynamic loader
-                continue
-                
-            lib_path = str(lib_file.absolute())
-            try:
-                rpath_cmd = ["patchelf", "--set-rpath", str(libs_path), lib_path]
-                run_command(rpath_cmd)
-                print(f"Set RPATH of {lib_path} to {libs_path}")
-            except Exception as e:
-                print(f"Warning: Failed to set RPATH for {lib_path}: {e}")
-    
-    print(f"Binary {binary_path} and libraries in {libs_dir} patched to use libraries in {libs_dir}")
+        if not is_patchable_shared_object(lib_file):
+            continue
+
+        lib_path = str(lib_file.absolute())
+        try:
+            run_command(["patchelf", "--set-rpath", str(libs_path), lib_path])
+            print(f"Set RPATH of {lib_path} to {libs_path}")
+        except Exception as exc:
+            print(f"Warning: Failed to set RPATH for {lib_path}: {exc}")
+
+    print(f"Binary {binary_path} and libraries in {libs_path} patched to use libraries in {libs_path}")
+
 
 def main():
-    """Main function to parse arguments and dispatch to appropriate handler."""
+    """Main function to parse arguments and dispatch to the selected handler."""
     parser = create_parser()
-    
+
     if len(sys.argv) == 1:
         parser.print_help()
         sys.exit(0)
-    
+
     args = parser.parse_args()
-    
-    if args.command == 'get-from-container':
+
+    if args.command == "get-from-container":
         get_from_container(args)
-    elif args.command == 'get-debuginfo':
+    elif args.command == "get-debuginfo":
         get_debuginfo(args)
-    elif args.command == 'patchelf':
+    elif args.command == "patchelf":
         patchelf(args)
     else:
         parser.print_help()
+
 
 if __name__ == "__main__":
     main()
