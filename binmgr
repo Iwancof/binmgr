@@ -483,7 +483,11 @@ def extract_zip_bytes(zip_bytes, dest_dir):
 
 
 def list_source_paths(libs_path, lib_file, env):
-    output = run_command(["eu-srcfiles", "--debuginfo-path", str(libs_path), str(lib_file)], check=False, env=env)
+    output = run_command(
+        ["eu-srcfiles", "--debuginfo-path", str(libs_path), "-e", str(lib_file)],
+        check=False,
+        env=env,
+    )
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
@@ -638,7 +642,7 @@ def get_source(args):
     print(f'Set DEBUGINFOD_URLS="{args.debuginfod_urls}"')
 
     result = run_command_bytes_result(
-        ["eu-srcfiles", "--debuginfo-path", str(libs_path), "--zip", str(lib_file)],
+        ["eu-srcfiles", "--debuginfo-path", str(libs_path), "-e", str(lib_file), "--zip"],
         env=env,
     )
     if result.returncode != 0 or not result.stdout:
