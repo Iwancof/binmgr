@@ -11,6 +11,7 @@ from pathlib import Path
 
 DEFAULT_DEBUGINFOD_URLS = "http://debuginfod.ubuntu.com"
 ELF_MAGIC = b"\x7fELF"
+DEFAULT_VERIFY_SYMBOL = "_int_malloc"
 
 
 def create_parser():
@@ -65,6 +66,28 @@ Example:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     get_debuginfo_parser.add_argument("--libs", required=True, help="Path to libraries directory")
+    get_debuginfo_parser.add_argument(
+        "--debuginfod-urls",
+        default=DEFAULT_DEBUGINFOD_URLS,
+        help="DEBUGINFOD_URLS value to use",
+    )
+    get_debuginfo_parser.add_argument(
+        "--debuglink-mode",
+        choices=["symlink", "copy"],
+        default="symlink",
+        help="How to satisfy an existing .gnu_debuglink basename",
+    )
+    get_debuginfo_parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify that GDB can resolve the requested libc debug symbol",
+    )
+    get_debuginfo_parser.add_argument(
+        "--verify-symbol",
+        action="append",
+        default=None,
+        help=f"Symbol to verify with GDB; defaults to {DEFAULT_VERIFY_SYMBOL}",
+    )
 
     patchelf_parser = subparsers.add_parser(
         "patchelf",
@@ -83,10 +106,14 @@ Example:
     return parser
 
 
+def run_command_result(cmd, env=None):
+    print(f"Running command: {' '.join(str(part) for part in cmd)}")
+    return subprocess.run(cmd, check=False, text=True, capture_output=True, env=env)
+
+
 def run_command(cmd, check=True, env=None):
     """Run a command and return stdout on success."""
-    print(f"Running command: {' '.join(str(part) for part in cmd)}")
-    result = subprocess.run(cmd, check=False, text=True, capture_output=True, env=env)
+    result = run_command_result(cmd, env=env)
     if result.returncode != 0:
         if check:
             print(f"Error executing command: {' '.join(str(part) for part in cmd)}")
@@ -190,6 +217,136 @@ def find_loader_in_libs(libs_path):
     return None
 
 
+def parse_gnu_debuglink(readelf_output):
+    for line in readelf_output.splitlines():
+        match = re.search(r"\]\s+(\S+\.debug)\b", line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def get_gnu_debuglink(elf_path):
+    output = run_command(["readelf", "--string-dump=.gnu_debuglink", str(elf_path)], check=False)
+    return parse_gnu_debuglink(output)
+
+
+def get_build_id(elf_path):
+    output = run_command(["readelf", "-n", str(elf_path)], check=False)
+    match = re.search(r"Build ID:\s*([0-9a-fA-F]+)", output)
+    return match.group(1) if match else None
+
+
+def first_existing_path(output):
+    for line in output.splitlines():
+        candidate = Path(line.strip())
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def debuglink_alias_target(libs_path, lib_file, canonical_debug_file):
+    debuglink_name = get_gnu_debuglink(lib_file)
+    if debuglink_name:
+        return libs_path / debuglink_name
+    return canonical_debug_file
+
+
+def same_file(left, right):
+    try:
+        return left.exists() and right.exists() and left.samefile(right)
+    except OSError:
+        return False
+
+
+def ensure_debug_alias(canonical_debug_file, alias_path, mode):
+    if canonical_debug_file == alias_path:
+        return
+
+    if same_file(alias_path, canonical_debug_file):
+        return
+
+    if alias_path.exists() or alias_path.is_symlink():
+        alias_path.unlink()
+
+    if mode == "copy":
+        shutil.copy2(canonical_debug_file, alias_path)
+        print(f"Copied debug alias: {alias_path} -> {canonical_debug_file}")
+        return
+
+    relative_target = os.path.relpath(canonical_debug_file, alias_path.parent)
+    alias_path.symlink_to(relative_target)
+    print(f"Created debug alias: {alias_path} -> {relative_target}")
+
+
+def add_debuglink_if_missing(lib_file, debug_file):
+    if get_gnu_debuglink(lib_file):
+        return
+    run_command(["objcopy", "--add-gnu-debuglink", str(debug_file), str(lib_file)])
+    print(f"Added debug link: {lib_file} -> {debug_file}")
+
+
+def install_debug_info(libs_path, lib_file, debuginfo_path, debuglink_mode):
+    canonical_debug_file = libs_path / f"{lib_file.name}.debug"
+    print(f"Copying debug info from {debuginfo_path} to {canonical_debug_file}")
+    shutil.copy2(debuginfo_path, canonical_debug_file)
+
+    alias_path = debuglink_alias_target(libs_path, lib_file, canonical_debug_file)
+    ensure_debug_alias(canonical_debug_file, alias_path, debuglink_mode)
+    add_debuglink_if_missing(lib_file, alias_path)
+    return canonical_debug_file
+
+
+def find_libc(libs_path):
+    preferred = libs_path / "libc.so.6"
+    if preferred.exists():
+        return preferred
+    for lib_file in iter_library_files(libs_path):
+        if lib_file.name.startswith("libc") and ".so" in lib_file.name:
+            return lib_file
+    return None
+
+
+def gdb_resolves_symbol(libs_path, lib_file, symbol):
+    result = run_command_result(
+        [
+            "gdb",
+            "-q",
+            "-nx",
+            "-batch",
+            "-ex",
+            "set debuginfod enabled off",
+            "-ex",
+            f"set debug-file-directory {libs_path}",
+            "-ex",
+            f"file {lib_file}",
+            "-ex",
+            f"info address {symbol}",
+        ]
+    )
+    output = result.stdout + result.stderr
+    if output:
+        print(output, end="" if output.endswith("\n") else "\n")
+    return f'Symbol "{symbol}"' in output and f'No symbol "{symbol}"' not in output
+
+
+def verify_gdb_symbols(libs_path, symbols):
+    libc = find_libc(libs_path)
+    if not libc:
+        print("Error: libc was not found in libs directory; cannot verify libc debug symbols")
+        sys.exit(1)
+
+    failures = []
+    for symbol in symbols:
+        if not gdb_resolves_symbol(libs_path, libc, symbol):
+            failures.append(symbol)
+
+    if failures:
+        print(f"Error: GDB did not resolve debug symbols: {', '.join(failures)}")
+        sys.exit(1)
+
+    print(f"GDB resolved debug symbols in {libc}: {', '.join(symbols)}")
+
+
 def get_from_container(args):
     """Extract shared libraries from a container."""
     container_engine = args.container
@@ -254,20 +411,21 @@ def get_debuginfo(args):
     """Download debug information for libraries."""
     libs_path = require_directory(args.libs, "Directory")
     env = os.environ.copy()
-    env["DEBUGINFOD_URLS"] = DEFAULT_DEBUGINFOD_URLS
-    print(f'Set DEBUGINFOD_URLS="{DEFAULT_DEBUGINFOD_URLS}"')
+    env["DEBUGINFOD_URLS"] = args.debuginfod_urls
+    print(f'Set DEBUGINFOD_URLS="{args.debuginfod_urls}"')
 
     for lib_file in iter_library_files(libs_path):
-        debug_output_path = libs_path / f"{lib_file.name}.debug"
-        debuginfo_output = run_command(["debuginfod-find", "debuginfo", str(lib_file)], check=False, env=env).strip()
+        debuginfo_output = run_command(["debuginfod-find", "debuginfo", str(lib_file)], check=False, env=env)
+        debuginfo_path = first_existing_path(debuginfo_output)
 
-        if "No such file or directory" not in debuginfo_output and debuginfo_output:
-            print(f"Copying debug info from {debuginfo_output} to {debug_output_path}")
-            shutil.copy(debuginfo_output, debug_output_path)
-            run_command(["objcopy", "--add-gnu-debuglink", str(debug_output_path), str(lib_file)])
-            print(f"Added debug link: {lib_file} -> {debug_output_path}")
+        if debuginfo_path:
+            install_debug_info(libs_path, lib_file, debuginfo_path, args.debuglink_mode)
         else:
             print(f"Debug info not found for {lib_file}, skipping")
+
+    if args.verify:
+        symbols = args.verify_symbol or [DEFAULT_VERIFY_SYMBOL]
+        verify_gdb_symbols(libs_path, symbols)
 
     print(f"Debug information processing completed for {libs_path}")
 
