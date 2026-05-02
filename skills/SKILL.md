@@ -1,6 +1,11 @@
-# binmgr Skill Notes
+---
+name: binmgr
+description: Use binmgr to prepare matched CTF binary runtimes by extracting libraries from containers, patching binaries, installing debuginfo/source files, and generating GDB setup files so libc internals such as _int_malloc are visible.
+---
 
-Use `binmgr` to build a reproducible local runtime for pwn/rev binaries, then make GDB see the same libc, loader, debug symbols, and source paths.
+# binmgr Runtime Setup
+
+Use this skill when a pwn/rev challenge binary needs a reproducible local runtime, matched libc/loader, glibc debug symbols, source files, or a GDB command file for local debugging.
 
 ## Runtime Extraction
 
@@ -40,15 +45,15 @@ Use a different provider when needed:
 binmgr get-debuginfo --libs libs --debuginfod-urls 'http://debuginfod.ubuntu.com'
 ```
 
-## glibc Source
+## Source Files
 
-After debuginfo is installed, fetch source files referenced by DWARF:
+After debuginfo is installed, fetch source files referenced by DWARF. For glibc, this can be large; use a smaller library first if you only need to validate the workflow.
 
 ```bash
 binmgr get-source --libs libs --library libc.so.6 --out work/glibc-src
 ```
 
-This uses `eu-srcfiles --zip --debuginfo-path libs libc.so.6`, extracts the returned archive, and writes a `gdb-source-map.gdb` file containing `set substitute-path` commands.
+This uses `eu-srcfiles --debuginfo-path libs -e libc.so.6 --zip`, extracts the returned archive, and writes a `gdb-source-map.gdb` file containing `set substitute-path` commands.
 
 ## GDB Setup
 
