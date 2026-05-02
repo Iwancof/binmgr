@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 
 import argparse
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
+from pathlib import PurePosixPath
 
 
 DEFAULT_DEBUGINFOD_URLS = "http://debuginfod.ubuntu.com"
@@ -26,6 +29,8 @@ and patch binaries to use the extracted libraries.
 Usage:
   binmgr get-from-container [--container=docker|podman] --dockerfile=PATH --binary=PATH
   binmgr get-debuginfo --libs=PATH
+  binmgr get-source --libs=PATH [--library=libc.so.6]
+  binmgr gdb-setup --libs=PATH --out=PATH
   binmgr patchelf --binary=PATH --lib=PATH
   binmgr --help
         """,
@@ -89,6 +94,50 @@ Example:
         help=f"Symbol to verify with GDB; defaults to {DEFAULT_VERIFY_SYMBOL}",
     )
 
+    get_source_parser = subparsers.add_parser(
+        "get-source",
+        help="Download and unpack source files for a library with DWARF info",
+        description="""
+Downloads source files referenced by library DWARF using eu-srcfiles and debuginfod.
+
+Example:
+  binmgr get-source --libs ./libs --library libc.so.6 --out ./sources
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    get_source_parser.add_argument("--libs", required=True, help="Path to libraries directory")
+    get_source_parser.add_argument(
+        "--library",
+        default=None,
+        help="Library filename or path to fetch sources for; defaults to libc in --libs",
+    )
+    get_source_parser.add_argument(
+        "--out",
+        default=None,
+        help="Output source root; defaults to <libs>/sources",
+    )
+    get_source_parser.add_argument(
+        "--debuginfod-urls",
+        default=DEFAULT_DEBUGINFOD_URLS,
+        help="DEBUGINFOD_URLS value to use",
+    )
+
+    gdb_setup_parser = subparsers.add_parser(
+        "gdb-setup",
+        help="Generate a GDB command file for local libs, debug files, and sources",
+        description="""
+Writes a GDB command file with solib-search-path, debug-file-directory, and source maps.
+
+Example:
+  binmgr gdb-setup --libs ./libs --sources ./libs/sources --binary ./prob.patched --out ./gdb-binmgr.gdb
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    gdb_setup_parser.add_argument("--libs", required=True, help="Path to libraries directory")
+    gdb_setup_parser.add_argument("--sources", default=None, help="Source root produced by get-source")
+    gdb_setup_parser.add_argument("--binary", default=None, help="Optional binary to load with 'file'")
+    gdb_setup_parser.add_argument("--out", required=True, help="Output GDB command file")
+
     patchelf_parser = subparsers.add_parser(
         "patchelf",
         help="Patch binary to use extracted libraries",
@@ -121,6 +170,11 @@ def run_command(cmd, check=True, env=None):
             sys.exit(1)
         return result.stdout + result.stderr
     return result.stdout
+
+
+def run_command_bytes_result(cmd, env=None):
+    print(f"Running command: {' '.join(str(part) for part in cmd)}")
+    return subprocess.run(cmd, check=False, capture_output=True, env=env)
 
 
 def ensure_directory(directory):
@@ -306,6 +360,24 @@ def find_libc(libs_path):
     return None
 
 
+def resolve_library(libs_path, library_name):
+    if library_name:
+        candidate = Path(library_name)
+        if not candidate.is_absolute():
+            candidate = libs_path / library_name
+        candidate = candidate.absolute()
+        if not candidate.exists():
+            print(f"Error: library {library_name} was not found")
+            sys.exit(1)
+        return candidate
+
+    libc = find_libc(libs_path)
+    if not libc:
+        print("Error: libc was not found in libs directory; pass --library explicitly")
+        sys.exit(1)
+    return libc
+
+
 def gdb_resolves_symbol(libs_path, lib_file, symbol):
     result = run_command_result(
         [
@@ -345,6 +417,107 @@ def verify_gdb_symbols(libs_path, symbols):
         sys.exit(1)
 
     print(f"GDB resolved debug symbols in {libc}: {', '.join(symbols)}")
+
+
+def debuginfod_env(urls):
+    env = os.environ.copy()
+    env["DEBUGINFOD_URLS"] = urls
+    return env
+
+
+def source_output_dir(out_root, lib_file):
+    build_id = get_build_id(lib_file)
+    name = build_id or lib_file.name.replace("/", "_")
+    return out_root / name
+
+
+def safe_zip_path(member_name):
+    path = PurePosixPath(member_name)
+    parts = [part for part in path.parts if part not in ("", ".", "/", "..")]
+    if not parts:
+        return None
+    return Path(*parts)
+
+
+def extract_zip_bytes(zip_bytes, dest_dir):
+    extracted = 0
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        for member in archive.infolist():
+            safe_path = safe_zip_path(member.filename)
+            if safe_path is None:
+                continue
+
+            target = dest_dir / safe_path
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(member) as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            extracted += 1
+    return extracted
+
+
+def list_source_paths(libs_path, lib_file, env):
+    output = run_command(["eu-srcfiles", "--debuginfo-path", str(libs_path), str(lib_file)], check=False, env=env)
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def source_parent_paths(source_paths):
+    parents = []
+    for source_path in source_paths:
+        if source_path.startswith("/"):
+            parents.append(str(PurePosixPath(source_path).parent))
+    return parents
+
+
+def compute_substitute_rules(source_paths, source_dir):
+    rules = []
+
+    if any(path.startswith("./") for path in source_paths):
+        rules.append(("./", str(source_dir)))
+
+    absolute_parents = source_parent_paths(source_paths)
+    if absolute_parents:
+        common = os.path.commonpath(absolute_parents)
+        local_common = source_dir / common.lstrip("/")
+        local_target = local_common if local_common.exists() else source_dir
+        rules.append((common, str(local_target)))
+
+    relative_tops = set()
+    for source_path in source_paths:
+        if source_path.startswith("/") or source_path.startswith("./"):
+            continue
+        parts = PurePosixPath(source_path).parts
+        if parts:
+            relative_tops.add(parts[0])
+
+    for top in sorted(relative_tops):
+        local_top = source_dir / top
+        if local_top.exists():
+            rules.append((top, str(local_top)))
+
+    deduped = []
+    seen = set()
+    for rule in rules:
+        if rule in seen:
+            continue
+        seen.add(rule)
+        deduped.append(rule)
+    return deduped
+
+
+def write_source_map(source_dir, rules):
+    map_file = source_dir / "gdb-source-map.gdb"
+    lines = [
+        "# Generated by binmgr get-source.",
+        "# Load this file with: source /path/to/gdb-source-map.gdb",
+    ]
+    for old, new in rules:
+        lines.append(f"set substitute-path {old} {new}")
+    map_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return map_file
 
 
 def get_from_container(args):
@@ -430,6 +603,72 @@ def get_debuginfo(args):
     print(f"Debug information processing completed for {libs_path}")
 
 
+def get_source(args):
+    """Download and unpack source files referenced by library DWARF."""
+    libs_path = require_directory(args.libs, "Directory")
+    lib_file = resolve_library(libs_path, args.library)
+    out_root = Path(args.out).absolute() if args.out else libs_path / "sources"
+    source_dir = source_output_dir(out_root, lib_file)
+    source_dir.mkdir(parents=True, exist_ok=True)
+
+    env = debuginfod_env(args.debuginfod_urls)
+    print(f'Set DEBUGINFOD_URLS="{args.debuginfod_urls}"')
+
+    result = run_command_bytes_result(
+        ["eu-srcfiles", "--debuginfo-path", str(libs_path), "--zip", str(lib_file)],
+        env=env,
+    )
+    if result.returncode != 0 or not result.stdout:
+        stderr = result.stderr.decode(errors="replace")
+        print(f"Error: eu-srcfiles did not return a source zip for {lib_file}")
+        if stderr:
+            print(stderr)
+        sys.exit(1)
+
+    extracted = extract_zip_bytes(result.stdout, source_dir)
+    source_paths = list_source_paths(libs_path, lib_file, env)
+    rules = compute_substitute_rules(source_paths, source_dir)
+    map_file = write_source_map(source_dir, rules)
+
+    print(f"Extracted {extracted} source files to {source_dir}")
+    print(f"Wrote GDB source map to {map_file}")
+
+
+def source_map_files(sources_path):
+    if not sources_path:
+        return []
+    path = Path(sources_path).absolute()
+    if not path.exists():
+        print(f"Error: sources path {sources_path} does not exist")
+        sys.exit(1)
+    if path.is_file():
+        return [path]
+    return sorted(path.rglob("gdb-source-map.gdb"))
+
+
+def gdb_setup(args):
+    """Generate a reusable GDB command file for local runtime debugging."""
+    libs_path = require_directory(args.libs, "Directory")
+    out_file = Path(args.out).absolute()
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        "# Generated by binmgr gdb-setup.",
+        "set debuginfod enabled off",
+        f"set solib-search-path {libs_path}",
+        f"set debug-file-directory {libs_path}",
+    ]
+
+    if args.binary:
+        lines.append(f"file {Path(args.binary).absolute()}")
+
+    for map_file in source_map_files(args.sources):
+        lines.append(f"source {map_file}")
+
+    out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Wrote GDB setup file to {out_file}")
+
+
 def patchelf(args):
     """Patch binary and extracted libraries to use the requested runtime."""
     binary_path = Path(args.binary)
@@ -480,6 +719,10 @@ def main():
         get_from_container(args)
     elif args.command == "get-debuginfo":
         get_debuginfo(args)
+    elif args.command == "get-source":
+        get_source(args)
+    elif args.command == "gdb-setup":
+        gdb_setup(args)
     elif args.command == "patchelf":
         patchelf(args)
     else:
