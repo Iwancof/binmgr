@@ -69,6 +69,17 @@ String dump of section '.gnu_debuglink':
             binmgr.parse_ldd_loader("/lib64/ld-linux-x86-64.so.2 (0x7f)"),
             ("ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"),
         )
+        self.assertIsNone(
+            binmgr.parse_ldd_library(
+                "/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x7f)"
+            )
+        )
+        self.assertEqual(
+            binmgr.parse_ldd_loader(
+                "/lib64/ld-linux-x86-64.so.2 => /usr/lib64/ld-linux-x86-64.so.2 (0x7f)"
+            ),
+            ("ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2"),
+        )
 
 
 if __name__ == "__main__":

@@ -228,17 +228,19 @@ def parse_ldd_library(line):
     match = re.search(r"(\S+) => (/\S+)", line)
     if not match:
         return None
+    if match.group(1).startswith("/"):
+        return None
     return match.group(1), match.group(2)
 
 
 def parse_ldd_loader(line):
-    direct = re.search(r"(/\S+/ld-[^( ]+)", line)
-    if direct:
-        return os.path.basename(direct.group(1)), direct.group(1)
-
     linked = re.search(r"(/\S+/ld-\S+) => (/\S+)", line)
     if linked:
         return os.path.basename(linked.group(1)), linked.group(2)
+
+    direct = re.search(r"(/\S+/ld-[^( ]+)", line)
+    if direct:
+        return os.path.basename(direct.group(1)), direct.group(1)
 
     return None
 
