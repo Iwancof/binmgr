@@ -2,8 +2,10 @@
 
 import argparse
 import io
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,19 @@ from pathlib import PurePosixPath
 DEFAULT_DEBUGINFOD_URLS = "http://debuginfod.ubuntu.com"
 ELF_MAGIC = b"\x7fELF"
 DEFAULT_VERIFY_SYMBOL = "_int_malloc"
+DEFAULT_GLIBC_SYMBOLS = [
+    "main_arena",
+    "_IO_2_1_stderr_",
+    "_IO_list_all",
+    "_IO_wfile_jumps",
+    "system",
+    "setcontext",
+]
+DEFAULT_LD_SYMBOLS = [
+    "_rtld_global",
+    "_dl_load_lock",
+    "_dl_rtld_lock_recursive",
+]
 
 
 def create_parser():
@@ -28,10 +43,16 @@ and patch binaries to use the extracted libraries.
 
 Usage:
   binmgr get-from-container [--container=docker|podman] --dockerfile=PATH --binary=PATH
+  binmgr get-from-image --image=IMAGE [--platform=linux/amd64] --binary=PATH
+  binmgr import-runtime --ld=PATH --libc=PATH --binary=PATH
+  binmgr run-local --libs=PATH --binary=PATH
   binmgr get-debuginfo --libs=PATH
   binmgr get-source --libs=PATH [--library=libc.so.6]
+  binmgr symbol-report --libs=PATH [--json-out=PATH]
   binmgr gdb-setup --libs=PATH --out=PATH
   binmgr patchelf --binary=PATH --lib=PATH
+  binmgr patch-string --binary=PATH --out=PATH --from=OLD --to=NEW
+  binmgr self-check
   binmgr --help
         """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -43,7 +64,7 @@ Usage:
         help="Extract shared libraries from a container",
         description="""
 Creates a temporary container, copies a binary to it, runs ldd to find dependencies,
-and copies those dependencies back to the host.
+and copies those dependencies back to the host while dereferencing container symlinks.
 
 Example:
   binmgr get-from-container --container=docker --dockerfile=./Dockerfile --binary=/path/to/bin
@@ -58,6 +79,94 @@ Example:
     )
     get_from_container_parser.add_argument("--dockerfile", required=True, help="Path to Dockerfile to build")
     get_from_container_parser.add_argument("--binary", required=True, help="Path to binary to analyze")
+    get_from_container_parser.add_argument(
+        "--libs",
+        default="./libs",
+        help="Output libraries directory",
+    )
+
+    get_from_image_parser = subparsers.add_parser(
+        "get-from-image",
+        help="Extract shared libraries from an existing container image",
+        description="""
+Runs a temporary container from a known image, copies a local challenge binary into it,
+uses ldd to find dependencies, and copies the matched runtime back to the host.
+
+Example:
+  binmgr get-from-image --image ubuntu:16.04 --platform linux/amd64 --binary ./chall
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    get_from_image_parser.add_argument("--image", required=True, help="Container image to run")
+    get_from_image_parser.add_argument(
+        "--platform",
+        default=None,
+        help="Optional container platform, such as linux/amd64 or linux/i386",
+    )
+    get_from_image_parser.add_argument("--binary", required=True, help="Path to binary to analyze")
+    get_from_image_parser.add_argument("--libs", default="./libs", help="Output libraries directory")
+    get_from_image_parser.add_argument(
+        "--container",
+        choices=["docker", "podman"],
+        default="docker",
+        help="Container engine to use",
+    )
+    get_from_image_parser.add_argument(
+        "--extra-path",
+        action="append",
+        default=[],
+        help="Additional absolute path inside the container to copy into --libs",
+    )
+    get_from_image_parser.add_argument(
+        "--patch-output",
+        default=None,
+        help="Copy --binary to this path and patch the copy after extraction",
+    )
+
+    import_runtime_parser = subparsers.add_parser(
+        "import-runtime",
+        help="Import an existing loader/libc pair into a runtime directory",
+        description="""
+Copies a known loader/libc pair into libs, creates SONAME symlinks when needed,
+verifies architecture compatibility, optionally patches a copied target, and emits a manifest.
+
+Example:
+  binmgr import-runtime --ld ./ld-linux-x86-64.so.2 --libc ./libc-2.23.so --binary ./chall --patch-output ./chall.patched
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    import_runtime_parser.add_argument("--ld", required=True, help="Path to dynamic loader")
+    import_runtime_parser.add_argument("--libc", required=True, help="Path to libc")
+    import_runtime_parser.add_argument("--binary", required=True, help="Path to binary to verify or patch")
+    import_runtime_parser.add_argument("--libs", default="./libs", help="Output libraries directory")
+    import_runtime_parser.add_argument(
+        "--extra",
+        action="append",
+        default=[],
+        help="Additional local library path to copy into --libs",
+    )
+    import_runtime_parser.add_argument(
+        "--patch-output",
+        default=None,
+        help="Copy --binary to this path and patch the copy after import",
+    )
+
+    run_local_parser = subparsers.add_parser(
+        "run-local",
+        help="Emit or run a loader --library-path command for a local runtime",
+        description="""
+Builds the reproducible command used when a challenge already has a local loader/libs runtime.
+
+Example:
+  binmgr run-local --libs ./libs --binary ./chall --script ./run-local.sh
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    run_local_parser.add_argument("--libs", default="./libs", help="Runtime libraries directory")
+    run_local_parser.add_argument("--binary", required=True, help="Binary to run")
+    run_local_parser.add_argument("--script", default=None, help="Optional run script path to write")
+    run_local_parser.add_argument("--run", action="store_true", help="Execute the command after printing it")
+    run_local_parser.add_argument("program_args", nargs=argparse.REMAINDER, help="Arguments after -- for the binary")
 
     get_debuginfo_parser = subparsers.add_parser(
         "get-debuginfo",
@@ -121,6 +230,50 @@ Example:
         default=DEFAULT_DEBUGINFOD_URLS,
         help="DEBUGINFOD_URLS value to use",
     )
+    get_source_parser.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="Timeout in seconds for eu-srcfiles --zip; use 0 to disable",
+    )
+    get_source_parser.add_argument(
+        "--verify-file",
+        action="append",
+        default=[],
+        help="Verify that an extracted source path ending with this value exists",
+    )
+    get_source_parser.add_argument(
+        "--list-sources",
+        action="store_true",
+        help="List DWARF source paths and exit without downloading the source zip",
+    )
+
+    symbol_report_parser = subparsers.add_parser(
+        "symbol-report",
+        help="Report exploit-relevant libc/ld symbol offsets",
+        description="""
+Uses local debuginfo through GDB to resolve common libc and dynamic-linker symbols.
+The command prints a text summary and can write machine-readable JSON.
+
+Example:
+  binmgr symbol-report --libs ./libs --json-out ./work/binmgr-symbols.json
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    symbol_report_parser.add_argument("--libs", required=True, help="Path to libraries directory")
+    symbol_report_parser.add_argument(
+        "--symbol",
+        action="append",
+        default=[],
+        help="Additional symbol to resolve; use libc:name or ld:name to select the object",
+    )
+    symbol_report_parser.add_argument(
+        "--require",
+        action="append",
+        default=[],
+        help="Required symbol; missing required symbols make the command fail",
+    )
+    symbol_report_parser.add_argument("--json-out", default=None, help="Optional JSON report output path")
 
     gdb_setup_parser = subparsers.add_parser(
         "gdb-setup",
@@ -137,6 +290,23 @@ Example:
     gdb_setup_parser.add_argument("--sources", default=None, help="Source root produced by get-source")
     gdb_setup_parser.add_argument("--binary", default=None, help="Optional binary to load with 'file'")
     gdb_setup_parser.add_argument("--out", required=True, help="Output GDB command file")
+    gdb_setup_parser.add_argument(
+        "--disable-randomization",
+        action="store_true",
+        help="Add 'set disable-randomization on'",
+    )
+    gdb_setup_parser.add_argument(
+        "--follow-fork-mode",
+        choices=["parent", "child"],
+        default=None,
+        help="Add a follow-fork-mode setting",
+    )
+    gdb_setup_parser.add_argument(
+        "--symbol-var",
+        action="append",
+        default=[],
+        help="Add a GDB convenience variable for a symbol, e.g. main_arena",
+    )
 
     patchelf_parser = subparsers.add_parser(
         "patchelf",
@@ -151,12 +321,42 @@ Example:
     )
     patchelf_parser.add_argument("--binary", required=True, help="Path to binary to patch")
     patchelf_parser.add_argument("--lib", required=True, help="Path to libraries directory")
+    patchelf_parser.add_argument(
+        "--target-only",
+        action="store_true",
+        help="Patch only --binary; do not set RPATH on copied shared libraries",
+    )
+
+    patch_string_parser = subparsers.add_parser(
+        "patch-string",
+        help="Patch a fixed-width string in a copied binary",
+        description="""
+Copies a binary to --out, replaces an embedded byte string without changing file size,
+and reports patched offsets. The original binary is not modified.
+
+Example:
+  binmgr patch-string --binary ./chall --out ./work/chall.local --from /sandbox/ --to ./local/
+        """,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    patch_string_parser.add_argument("--binary", required=True, help="Original binary to copy")
+    patch_string_parser.add_argument("--out", required=True, help="Patched output path")
+    patch_string_parser.add_argument("--from", dest="old", required=True, help="String to replace")
+    patch_string_parser.add_argument("--to", dest="new", required=True, help="Replacement string")
+    patch_string_parser.add_argument("--all", action="store_true", help="Patch every occurrence")
+    patch_string_parser.add_argument("--json-out", default=None, help="Optional JSON report output path")
+
+    self_check_parser = subparsers.add_parser(
+        "self-check",
+        help="Check binmgr PATH visibility and helper tool availability",
+    )
+    self_check_parser.add_argument("--json", action="store_true", help="Print JSON status")
 
     return parser
 
 
 def run_command_result(cmd, env=None):
-    print(f"Running command: {' '.join(str(part) for part in cmd)}")
+    print(f"Running command: {' '.join(str(part) for part in cmd)}", flush=True)
     return subprocess.run(
         cmd,
         check=False,
@@ -166,6 +366,25 @@ def run_command_result(cmd, env=None):
         capture_output=True,
         env=env,
     )
+
+
+def command_output(result):
+    chunks = []
+    for stream in (result.stdout, result.stderr):
+        if not stream:
+            continue
+        if isinstance(stream, bytes):
+            chunks.append(stream.decode(errors="replace"))
+        else:
+            chunks.append(stream)
+    return "".join(chunks)
+
+
+def print_command_failure(prefix, result):
+    print(prefix)
+    output = command_output(result).strip()
+    if output:
+        print(output)
 
 
 def run_command(cmd, check=True, env=None):
@@ -180,9 +399,19 @@ def run_command(cmd, check=True, env=None):
     return result.stdout
 
 
-def run_command_bytes_result(cmd, env=None):
-    print(f"Running command: {' '.join(str(part) for part in cmd)}")
-    return subprocess.run(cmd, check=False, capture_output=True, env=env)
+def run_command_bytes_result(cmd, env=None, timeout=None):
+    print(f"Running command: {' '.join(str(part) for part in cmd)}", flush=True)
+    try:
+        return subprocess.run(cmd, check=False, capture_output=True, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or b""
+        stderr = exc.stderr or b""
+        if isinstance(stdout, str):
+            stdout = stdout.encode()
+        if isinstance(stderr, str):
+            stderr = stderr.encode()
+        message = f"Timed out after {timeout} seconds\n".encode()
+        return subprocess.CompletedProcess(cmd, 124, stdout=stdout, stderr=stderr + message)
 
 
 def ensure_directory(directory):
@@ -194,6 +423,20 @@ def ensure_directory(directory):
 def require_directory(path, label):
     resolved = Path(path).absolute()
     if not resolved.exists() or not resolved.is_dir():
+        print(f"Error: {label} {path} does not exist")
+        sys.exit(1)
+    return resolved
+
+
+def ensure_output_directory(path):
+    resolved = Path(path).absolute()
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def require_file(path, label):
+    resolved = Path(path).absolute()
+    if not resolved.exists() or not resolved.is_file():
         print(f"Error: {label} {path} does not exist")
         sys.exit(1)
     return resolved
@@ -211,6 +454,39 @@ def is_elf_file(path):
 
 def iter_library_files(libs_path):
     return sorted((path for path in libs_path.iterdir() if is_elf_file(path)), key=lambda path: path.name)
+
+
+def readelf_header(elf_path):
+    return run_command(["readelf", "-h", str(elf_path)], check=False)
+
+
+def elf_machine(elf_path):
+    output = readelf_header(elf_path)
+    match = re.search(r"Machine:\s*(.+)", output)
+    return match.group(1).strip() if match else None
+
+
+def normalize_arch(value):
+    if not value:
+        return None
+    lowered = value.lower()
+    if "x86-64" in lowered or "x86_64" in lowered or "amd64" in lowered:
+        return "amd64"
+    if "80386" in lowered or "i386" in lowered or "i686" in lowered:
+        return "i386"
+    return lowered.replace(" ", "-")
+
+
+def platform_arch(platform):
+    if not platform:
+        return None
+    return normalize_arch(platform.rsplit("/", 1)[-1])
+
+
+def get_elf_soname(elf_path):
+    output = run_command(["readelf", "-d", str(elf_path)], check=False)
+    match = re.search(r"\(SONAME\)\s+Library soname: \[(.+?)\]", output)
+    return match.group(1) if match else None
 
 
 def is_loader_name(name):
@@ -246,8 +522,69 @@ def parse_ldd_loader(line):
 
 
 def copy_from_container(container_engine, container_name, source_path, dest_path):
-    run_command([container_engine, "cp", f"{container_name}:{source_path}", str(dest_path)])
-    print(f"Copied: {source_path} -> {dest_path}")
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.exists() or dest_path.is_symlink():
+        dest_path.unlink()
+
+    direct_result = run_command_result([container_engine, "cp", "-L", f"{container_name}:{source_path}", str(dest_path)])
+    if direct_result.returncode == 0:
+        print(f"Copied (dereferenced): {source_path} -> {dest_path}")
+        return
+
+    print_command_failure(
+        f"Warning: {container_engine} cp -L failed for {source_path}; retrying with cp -L inside the container",
+        direct_result,
+    )
+    if dest_path.exists() or dest_path.is_symlink():
+        dest_path.unlink()
+
+    temp_path = f"/tmp/binmgr-copy-{os.getpid()}-{dest_path.name}"
+    prepare_result = run_command_result(
+        [container_engine, "exec", container_name, "cp", "-L", source_path, temp_path]
+    )
+    if prepare_result.returncode != 0:
+        run_command([container_engine, "exec", container_name, "rm", "-f", temp_path], check=False)
+        print_command_failure(f"Error: failed to dereference {source_path} inside {container_name}", prepare_result)
+        sys.exit(1)
+
+    try:
+        fallback_result = run_command_result([container_engine, "cp", f"{container_name}:{temp_path}", str(dest_path)])
+        if fallback_result.returncode != 0:
+            print_command_failure(f"Error: failed to copy dereferenced {source_path} from {container_name}", fallback_result)
+            sys.exit(1)
+    finally:
+        run_command([container_engine, "exec", container_name, "rm", "-f", temp_path], check=False)
+
+    print(f"Copied (dereferenced via container): {source_path} -> {dest_path}")
+
+
+def runtime_symlink_problems(libs_path):
+    problems = []
+    for path in sorted(libs_path.iterdir(), key=lambda item: item.name):
+        if not path.is_symlink():
+            continue
+        target = os.readlink(path)
+        if os.path.isabs(target):
+            problems.append((path, target, "absolute symlink"))
+        elif not path.exists():
+            problems.append((path, target, "dangling symlink"))
+    return problems
+
+
+def report_runtime_symlink_problems(libs_path, fatal=False):
+    problems = runtime_symlink_problems(libs_path)
+    if not problems:
+        return []
+
+    level = "Error" if fatal else "Warning"
+    print(f"{level}: runtime extraction produced non-self-contained symlinks in {libs_path}:")
+    for path, target, reason in problems:
+        print(f"  {path.name} -> {target} ({reason})")
+
+    if fatal:
+        sys.exit(1)
+    return problems
 
 
 def find_dynamic_loader(container_engine, container_name):
@@ -279,6 +616,81 @@ def find_loader_in_libs(libs_path):
         if is_loader_name(lib_file.name) and "so" in lib_file.name:
             return lib_file
     return None
+
+
+def create_relative_symlink(target_path, link_path):
+    if link_path.exists() or link_path.is_symlink():
+        link_path.unlink()
+    relative_target = os.path.relpath(target_path, link_path.parent)
+    link_path.symlink_to(relative_target)
+    print(f"Created runtime alias: {link_path} -> {relative_target}")
+
+
+def copy_local_runtime_file(source_path, libs_path, role):
+    source = require_file(source_path, role)
+    dest = libs_path / source.name
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    shutil.copy2(source, dest)
+    print(f"Imported {role}: {source} -> {dest}")
+
+    aliases = []
+    soname = get_elf_soname(dest) if is_elf_file(dest) else None
+    if soname and soname != dest.name:
+        alias_path = libs_path / soname
+        create_relative_symlink(dest, alias_path)
+        aliases.append(alias_path)
+
+    return {
+        "role": role,
+        "source": str(source),
+        "dest": str(dest),
+        "aliases": [str(alias) for alias in aliases],
+        "soname": soname,
+    }
+
+
+def verify_runtime_arch(binary_path, libs_path, expected_arch=None):
+    binary = require_file(binary_path, "binary")
+    loader = find_loader_in_libs(libs_path)
+    libc = find_libc(libs_path)
+    items = [("binary", binary)]
+    if loader:
+        items.append(("loader", loader))
+    if libc:
+        items.append(("libc", libc))
+
+    arch = {}
+    for label, path in items:
+        machine = elf_machine(path)
+        arch[label] = {
+            "path": str(path),
+            "machine": machine,
+            "arch": normalize_arch(machine),
+        }
+
+    expected = expected_arch or arch["binary"]["arch"]
+    mismatches = []
+    for label, info in arch.items():
+        if expected and info["arch"] and info["arch"] != expected:
+            mismatches.append(f"{label}={info['arch']} ({info['path']})")
+
+    if mismatches:
+        print(f"Error: runtime architecture mismatch; expected {expected}")
+        for mismatch in mismatches:
+            print(f"  {mismatch}")
+        sys.exit(1)
+
+    if expected:
+        print(f"Runtime architecture verified: {expected}")
+    return arch
+
+
+def write_runtime_manifest(libs_path, manifest):
+    manifest_path = libs_path / "binmgr-runtime.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"Wrote runtime manifest to {manifest_path}")
+    return manifest_path
 
 
 def parse_gnu_debuglink(readelf_output):
@@ -450,6 +862,12 @@ def debuginfod_env(urls):
     return env
 
 
+def command_timeout(seconds):
+    if seconds is None or seconds <= 0:
+        return None
+    return seconds
+
+
 def source_output_dir(out_root, lib_file):
     build_id = get_build_id(lib_file)
     name = build_id or lib_file.name.replace("/", "_")
@@ -491,6 +909,39 @@ def list_source_paths(libs_path, lib_file, env):
         env=env,
     )
     return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def verify_source_files(source_dir, requested_files):
+    verified = []
+    missing = []
+    all_files = [path for path in source_dir.rglob("*") if path.is_file()]
+    all_posix = [(path, path.relative_to(source_dir).as_posix()) for path in all_files]
+
+    for requested in requested_files:
+        normalized = requested.lstrip("/")
+        exact = source_dir / normalized
+        if exact.exists() and exact.is_file():
+            verified.append(str(exact))
+            continue
+
+        match = next((path for path, rel in all_posix if rel.endswith(normalized)), None)
+        if match:
+            verified.append(str(match))
+        else:
+            missing.append(requested)
+
+    if verified:
+        print("Verified source files:")
+        for path in verified:
+            print(f"  {path}")
+
+    if missing:
+        print("Error: requested source files were not found:")
+        for path in missing:
+            print(f"  {path}")
+        sys.exit(1)
+
+    return verified
 
 
 def source_parent_paths(source_paths):
@@ -549,12 +1000,69 @@ def write_source_map(source_dir, rules):
     return map_file
 
 
+def copy_runtime_path(container_engine, container_name, source_path, libs_dir, kind, dest_name=None):
+    dest = libs_dir / (dest_name or os.path.basename(source_path))
+    copy_from_container(container_engine, container_name, source_path, dest)
+    return {
+        "kind": kind,
+        "source": source_path,
+        "dest": str(dest),
+        "name": dest.name,
+    }
+
+
+def extract_runtime_from_running_container(container_engine, container_name, container_binary_path, libs_dir, extra_paths):
+    ldd_output = run_command([container_engine, "exec", container_name, "ldd", container_binary_path])
+    print("LDD output:")
+    print(ldd_output)
+
+    copied = []
+    ld_found = False
+    for line in ldd_output.splitlines():
+        print(f"Processing line: {line}")
+
+        lib_match = parse_ldd_library(line)
+        if lib_match:
+            soname, lib_path = lib_match
+            copied.append(copy_runtime_path(container_engine, container_name, lib_path, libs_dir, "library", soname))
+            if "ld-linux" in lib_path or "ld.so" in lib_path:
+                ld_found = True
+                print(f"Identified dynamic loader: {lib_path}")
+
+        loader_match = parse_ldd_loader(line)
+        if loader_match:
+            ld_soname, ld_path = loader_match
+            copied.append(copy_runtime_path(container_engine, container_name, ld_path, libs_dir, "loader", ld_soname))
+            ld_found = True
+
+    if not ld_found:
+        print("Dynamic loader not found in ldd output, trying to find it manually...")
+        loader = find_dynamic_loader(container_engine, container_name)
+        if loader:
+            ld_soname, ld_path = loader
+            copied.append(copy_runtime_path(container_engine, container_name, ld_path, libs_dir, "loader", ld_soname))
+            ld_found = True
+
+    for extra_path in extra_paths or []:
+        copied.append(copy_runtime_path(container_engine, container_name, extra_path, libs_dir, "extra"))
+
+    if not ld_found:
+        print("WARNING: Could not find dynamic loader. The patched binary may not work correctly.")
+
+    report_runtime_symlink_problems(libs_dir, fatal=True)
+    return {
+        "ldd_output": ldd_output,
+        "copied": copied,
+        "loader_found": ld_found,
+    }
+
+
 def get_from_container(args):
     """Extract shared libraries from a container."""
     container_engine = args.container
     dockerfile_path = args.dockerfile
     binary_path = args.binary
-    libs_dir = Path(ensure_directory("./libs"))
+    libs_dir = ensure_output_directory(args.libs)
 
     dockerfile_dir = os.path.dirname(os.path.abspath(dockerfile_path)) or "."
     binary_basename = os.path.basename(binary_path)
@@ -569,44 +1077,209 @@ def get_from_container(args):
         run_command([container_engine, "cp", binary_path, f"{container_name}:{container_binary_path}"])
         run_command([container_engine, "exec", container_name, "chmod", "+x", container_binary_path])
 
-        ldd_output = run_command([container_engine, "exec", container_name, "ldd", container_binary_path])
-        print("LDD output:")
-        print(ldd_output)
-
-        ld_found = False
-        for line in ldd_output.splitlines():
-            print(f"Processing line: {line}")
-
-            lib_match = parse_ldd_library(line)
-            if lib_match:
-                soname, lib_path = lib_match
-                copy_from_container(container_engine, container_name, lib_path, libs_dir / soname)
-                if "ld-linux" in lib_path or "ld.so" in lib_path:
-                    ld_found = True
-                    print(f"Identified dynamic loader: {lib_path}")
-
-            loader_match = parse_ldd_loader(line)
-            if loader_match:
-                ld_soname, ld_path = loader_match
-                copy_from_container(container_engine, container_name, ld_path, libs_dir / ld_soname)
-                ld_found = True
-
-        if not ld_found:
-            print("Dynamic loader not found in ldd output, trying to find it manually...")
-            loader = find_dynamic_loader(container_engine, container_name)
-            if loader:
-                ld_soname, ld_path = loader
-                copy_from_container(container_engine, container_name, ld_path, libs_dir / ld_soname)
-                ld_found = True
-
-        if not ld_found:
-            print("WARNING: Could not find dynamic loader. The patched binary may not work correctly.")
+        runtime = extract_runtime_from_running_container(
+            container_engine,
+            container_name,
+            container_binary_path,
+            libs_dir,
+            [],
+        )
+        arch = verify_runtime_arch(binary_path, libs_dir)
+        write_runtime_manifest(
+            libs_dir,
+            {
+                "command": "get-from-container",
+                "dockerfile": str(Path(dockerfile_path).absolute()),
+                "binary": str(Path(binary_path).absolute()),
+                "libs": str(libs_dir),
+                "runtime": runtime,
+                "arch": arch,
+            },
+        )
 
     finally:
         run_command([container_engine, "rm", "-f", container_name])
         run_command([container_engine, "rmi", "-f", image_name])
 
     print(f"Libraries extracted to {libs_dir}")
+
+
+def safe_container_name(prefix, value):
+    safe_value = re.sub(r"[^a-zA-Z0-9_.-]+", "-", value).strip("-")
+    return f"{prefix}-{safe_value[:48]}-{os.getpid()}"
+
+
+def copy_and_patch_binary(binary_path, patch_output, libs_dir):
+    source = require_file(binary_path, "binary")
+    target = Path(patch_output).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    print(f"Copied target binary: {source} -> {target}")
+    return patch_binary_with_runtime(target, libs_dir, target_only=True)
+
+
+def get_from_image(args):
+    """Extract shared libraries from an existing container image."""
+    container_engine = args.container
+    binary_path = require_file(args.binary, "binary")
+    libs_dir = ensure_output_directory(args.libs)
+    binary_basename = binary_path.name
+    container_name = safe_container_name("binmgr-image", args.image)
+    container_binary_path = f"/tmp/{binary_basename}"
+
+    run_args = [container_engine, "run", "--name", container_name]
+    if args.platform:
+        run_args.extend(["--platform", args.platform])
+    run_args.extend(["-d", args.image, "sleep", "3600"])
+    run_command(run_args)
+
+    patched = None
+    try:
+        run_command([container_engine, "cp", str(binary_path), f"{container_name}:{container_binary_path}"])
+        run_command([container_engine, "exec", container_name, "chmod", "+x", container_binary_path])
+        runtime = extract_runtime_from_running_container(
+            container_engine,
+            container_name,
+            container_binary_path,
+            libs_dir,
+            args.extra_path,
+        )
+        arch = verify_runtime_arch(binary_path, libs_dir, expected_arch=platform_arch(args.platform))
+        if args.patch_output:
+            patched = copy_and_patch_binary(binary_path, args.patch_output, libs_dir)
+
+        write_runtime_manifest(
+            libs_dir,
+            {
+                "command": "get-from-image",
+                "image": args.image,
+                "platform": args.platform,
+                "binary": str(binary_path),
+                "libs": str(libs_dir),
+                "extra_paths": args.extra_path,
+                "runtime": runtime,
+                "arch": arch,
+                "patched": patched,
+            },
+        )
+    finally:
+        run_command([container_engine, "rm", "-f", container_name])
+
+    print(f"Libraries extracted from {args.image} to {libs_dir}")
+
+
+def import_runtime(args):
+    """Import a known loader/libc runtime pair."""
+    libs_dir = ensure_output_directory(args.libs)
+    imported = [
+        copy_local_runtime_file(args.ld, libs_dir, "loader"),
+        copy_local_runtime_file(args.libc, libs_dir, "libc"),
+    ]
+    for extra in args.extra:
+        imported.append(copy_local_runtime_file(extra, libs_dir, "extra"))
+
+    report_runtime_symlink_problems(libs_dir, fatal=True)
+    arch = verify_runtime_arch(args.binary, libs_dir)
+    patched = None
+    if args.patch_output:
+        patched = copy_and_patch_binary(args.binary, args.patch_output, libs_dir)
+
+    write_runtime_manifest(
+        libs_dir,
+        {
+            "command": "import-runtime",
+            "binary": str(require_file(args.binary, "binary")),
+            "libs": str(libs_dir),
+            "imported": imported,
+            "arch": arch,
+            "patched": patched,
+        },
+    )
+    print(f"Runtime imported to {libs_dir}")
+
+
+def normalize_program_args(program_args):
+    if program_args and program_args[0] == "--":
+        return program_args[1:]
+    return program_args or []
+
+
+def build_run_local_command(libs_path, binary_path, program_args):
+    libs = require_directory(libs_path, "Directory")
+    binary = require_file(binary_path, "binary")
+    loader = find_loader_in_libs(libs)
+    if not loader:
+        print("Error: Dynamic loader not found in libs directory")
+        sys.exit(1)
+    return [str(loader), "--library-path", str(libs), str(binary)] + normalize_program_args(program_args)
+
+
+def shell_join(command):
+    return " ".join(shlex.quote(str(part)) for part in command)
+
+
+def write_run_script(script_path, command):
+    script = Path(script_path).absolute()
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/bin/sh\nexec " + shell_join(command) + ' "$@"\n', encoding="utf-8")
+    script.chmod(script.stat().st_mode | 0o111)
+    print(f"Wrote run script to {script}")
+    return script
+
+
+def run_local(args):
+    """Emit or run a local loader invocation."""
+    command = build_run_local_command(args.libs, args.binary, args.program_args)
+    print(shell_join(command))
+    if args.script:
+        write_run_script(args.script, command)
+    if args.run:
+        result = subprocess.run(command, check=False)
+        sys.exit(result.returncode)
+
+
+def self_check_status():
+    executable = Path(sys.argv[0]).resolve()
+    path_binmgr = shutil.which("binmgr")
+    tools = {}
+    for tool in [
+        "patchelf",
+        "readelf",
+        "gdb",
+        "debuginfod-find",
+        "eu-srcfiles",
+        "docker",
+        "podman",
+    ]:
+        tools[tool] = shutil.which(tool)
+    return {
+        "executable": str(executable),
+        "path_binmgr": path_binmgr,
+        "path_visible": bool(path_binmgr),
+        "repo_local_hint": str(executable),
+        "path_hint": f"export PATH={executable.parent}:$PATH",
+        "tools": tools,
+    }
+
+
+def self_check(args):
+    status = self_check_status()
+    if args.json:
+        print(json.dumps(status, indent=2, sort_keys=True))
+        return
+
+    print(f"binmgr executable: {status['executable']}")
+    if status["path_visible"]:
+        print(f"PATH binmgr: {status['path_binmgr']}")
+    else:
+        print("PATH binmgr: not found")
+        print(f"Use repo-local executable directly: {status['repo_local_hint']}")
+        print(f"Or add it to PATH: {status['path_hint']}")
+
+    print("helper tools:")
+    for tool, found in status["tools"].items():
+        value = found if found else "missing"
+        print(f"  {tool}: {value}")
 
 
 def get_debuginfo(args):
@@ -616,18 +1289,34 @@ def get_debuginfo(args):
     env["DEBUGINFOD_URLS"] = args.debuginfod_urls
     print(f'Set DEBUGINFOD_URLS="{args.debuginfod_urls}"')
 
+    ready = []
+    missing = []
     for lib_file in iter_library_files(libs_path):
         debuginfo_output = run_command(["debuginfod-find", "debuginfo", str(lib_file)], check=False, env=env)
         debuginfo_path = first_existing_path(debuginfo_output)
 
         if debuginfo_path:
             install_debug_info(libs_path, lib_file, debuginfo_path, args.debuglink_mode)
+            ready.append(lib_file)
         else:
             print(f"Debug info not found for {lib_file}, skipping")
+            missing.append(lib_file)
 
     if args.verify:
         symbols = args.verify_symbol or [DEFAULT_VERIFY_SYMBOL]
         verify_gdb_symbols(libs_path, symbols)
+
+    print("Debug information summary:")
+    if missing and ready:
+        print(f"  partial success: {len(ready)} libraries ready, {len(missing)} missing")
+    elif missing:
+        print(f"  no debuginfo found: {len(missing)} libraries missing")
+    elif not ready:
+        print("  no ELF libraries found")
+    else:
+        print(f"  success: {len(ready)} libraries ready")
+    if missing:
+        print(f"  missing: {', '.join(lib.name for lib in missing)}")
 
     print(f"Debug information processing completed for {libs_path}")
 
@@ -638,15 +1327,33 @@ def get_source(args):
     lib_file = resolve_library(libs_path, args.library)
     out_root = Path(args.out).absolute() if args.out else libs_path / "sources"
     source_dir = source_output_dir(out_root, lib_file)
-    source_dir.mkdir(parents=True, exist_ok=True)
 
     env = debuginfod_env(args.debuginfod_urls)
     print(f'Set DEBUGINFOD_URLS="{args.debuginfod_urls}"')
 
+    if args.list_sources:
+        source_paths = list_source_paths(libs_path, lib_file, env)
+        for source_path in source_paths:
+            print(source_path)
+        print(f"Listed {len(source_paths)} source paths for {lib_file}")
+        return
+
+    source_dir.mkdir(parents=True, exist_ok=True)
+    timeout = command_timeout(args.timeout)
+    timeout_label = f"{timeout}s" if timeout else "disabled"
+    print(f"Downloading source zip for {lib_file} into {source_dir} (timeout: {timeout_label})", flush=True)
     result = run_command_bytes_result(
         ["eu-srcfiles", "--debuginfo-path", str(libs_path), "-e", str(lib_file), "--zip"],
         env=env,
+        timeout=timeout,
     )
+    if result.returncode == 124:
+        stderr = result.stderr.decode(errors="replace")
+        print(f"Error: eu-srcfiles timed out while downloading sources for {lib_file}")
+        if stderr:
+            print(stderr)
+        sys.exit(1)
+
     if result.returncode != 0 or not result.stdout:
         stderr = result.stderr.decode(errors="replace")
         print(f"Error: eu-srcfiles did not return a source zip for {lib_file}")
@@ -654,10 +1361,14 @@ def get_source(args):
             print(stderr)
         sys.exit(1)
 
+    print(f"Downloaded source zip: {len(result.stdout)} bytes")
+    print(f"Unpacking source zip into {source_dir}", flush=True)
     extracted = extract_zip_bytes(result.stdout, source_dir)
+    print("Reading source paths for GDB substitute-path rules", flush=True)
     source_paths = list_source_paths(libs_path, lib_file, env)
     rules = compute_substitute_rules(source_paths, source_dir)
     map_file = write_source_map(source_dir, rules)
+    verify_source_files(source_dir, args.verify_file)
 
     print(f"Extracted {extracted} source files to {source_dir}")
     print(f"Wrote GDB source map to {map_file}")
@@ -675,6 +1386,133 @@ def source_map_files(sources_path):
     return sorted(path.rglob("gdb-source-map.gdb"))
 
 
+def parse_symbol_spec(spec, default_target="libc"):
+    if ":" in spec:
+        target, symbol = spec.split(":", 1)
+        target = target.strip()
+        symbol = symbol.strip()
+    else:
+        target = default_target
+        symbol = spec.strip()
+    if target not in ("libc", "ld"):
+        print(f"Error: unknown symbol target {target}; use libc:name or ld:name")
+        sys.exit(1)
+    if not symbol:
+        print(f"Error: empty symbol spec {spec}")
+        sys.exit(1)
+    return target, symbol
+
+
+def symbol_plan(extra_symbols):
+    plan = {
+        "libc": list(DEFAULT_GLIBC_SYMBOLS),
+        "ld": list(DEFAULT_LD_SYMBOLS),
+    }
+    for spec in extra_symbols:
+        target, symbol = parse_symbol_spec(spec)
+        if symbol not in plan[target]:
+            plan[target].append(symbol)
+    return plan
+
+
+def gdb_symbol_address(libs_path, lib_file, symbol):
+    result = run_command_result(
+        [
+            "gdb",
+            "-q",
+            "-nx",
+            "-batch",
+            "-ex",
+            "set debuginfod enabled off",
+            "-ex",
+            f"set debug-file-directory {libs_path}",
+            "-ex",
+            f"file {lib_file}",
+            "-ex",
+            f"info address {symbol}",
+        ]
+    )
+    output = command_output(result)
+    match = re.search(r"0x[0-9a-fA-F]+", output)
+    address = match.group(0) if match else None
+    ready = bool(address) and f'No symbol "{symbol}"' not in output
+    return {
+        "symbol": symbol,
+        "ready": ready,
+        "address": address,
+        "offset": address,
+        "library": str(lib_file),
+        "output": output.strip(),
+    }
+
+
+def symbol_report(args):
+    libs_path = require_directory(args.libs, "Directory")
+    libc = find_libc(libs_path)
+    loader = find_loader_in_libs(libs_path)
+    targets = {
+        "libc": libc,
+        "ld": loader,
+    }
+    plan = symbol_plan(args.symbol)
+    required = {parse_symbol_spec(spec) for spec in args.require}
+
+    report = {
+        "libs": str(libs_path),
+        "ready": [],
+        "missing": [],
+        "verified_symbols": {},
+    }
+    missing_required = []
+    for target, symbols in plan.items():
+        lib_file = targets[target]
+        report["verified_symbols"][target] = []
+        if not lib_file:
+            for symbol in symbols:
+                item = {
+                    "symbol": symbol,
+                    "ready": False,
+                    "address": None,
+                    "offset": None,
+                    "library": None,
+                    "output": f"{target} library not found",
+                }
+                report["verified_symbols"][target].append(item)
+                report["missing"].append(f"{target}:{symbol}")
+                if (target, symbol) in required:
+                    missing_required.append(f"{target}:{symbol}")
+            continue
+
+        for symbol in symbols:
+            item = gdb_symbol_address(libs_path, lib_file, symbol)
+            report["verified_symbols"][target].append(item)
+            key = f"{target}:{symbol}"
+            if item["ready"]:
+                report["ready"].append(key)
+                print(f"{key} {item['address']} ({lib_file.name})")
+            else:
+                report["missing"].append(key)
+                print(f"{key} missing")
+                if (target, symbol) in required:
+                    missing_required.append(key)
+
+    if args.json_out:
+        json_path = Path(args.json_out).absolute()
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Wrote symbol report to {json_path}")
+
+    print(f"Symbol report summary: {len(report['ready'])} ready, {len(report['missing'])} missing")
+    if missing_required:
+        print(f"Error: required symbols missing: {', '.join(missing_required)}")
+        sys.exit(1)
+
+
+def gdb_var_name(symbol):
+    cleaned = re.sub(r"\W+", "_", symbol).strip("_")
+    return f"binmgr_{cleaned or 'symbol'}"
+
+
 def gdb_setup(args):
     """Generate a reusable GDB command file for local runtime debugging."""
     libs_path = require_directory(args.libs, "Directory")
@@ -688,20 +1526,47 @@ def gdb_setup(args):
         f"set debug-file-directory {libs_path}",
     ]
 
+    if args.disable_randomization:
+        lines.append("set disable-randomization on")
+    if args.follow_fork_mode:
+        lines.append(f"set follow-fork-mode {args.follow_fork_mode}")
     if args.binary:
         lines.append(f"file {Path(args.binary).absolute()}")
 
     for map_file in source_map_files(args.sources):
         lines.append(f"source {map_file}")
+    for symbol in args.symbol_var:
+        lines.append(f"set ${gdb_var_name(symbol)} = &{symbol}")
 
     out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Wrote GDB setup file to {out_file}")
 
 
-def patchelf(args):
-    """Patch binary and extracted libraries to use the requested runtime."""
-    binary_path = Path(args.binary)
-    libs_path = require_directory(args.lib, "Directory")
+def set_rpath(path, libs_path, fatal=True):
+    result = run_command_result(["patchelf", "--set-rpath", str(libs_path), str(path)])
+    if result.returncode == 0:
+        print(f"Set RPATH of {path} to {libs_path}")
+        return True
+
+    print_command_failure(f"Error: failed to set RPATH for {path}", result)
+    if fatal:
+        sys.exit(1)
+    return False
+
+
+def set_interpreter(binary_path, ld_file):
+    result = run_command_result(["patchelf", "--set-interpreter", str(ld_file), str(binary_path)])
+    if result.returncode == 0:
+        print(f"Set interpreter of {binary_path} to {ld_file}")
+        return
+
+    print_command_failure(f"Error: failed to set interpreter for {binary_path}", result)
+    sys.exit(1)
+
+
+def patch_binary_with_runtime(binary_path, libs_path, target_only=False):
+    binary_path = Path(binary_path)
+    libs_path = require_directory(libs_path, "Directory")
 
     if not binary_path.exists():
         print(f"Error: Binary {binary_path} does not exist")
@@ -714,24 +1579,118 @@ def patchelf(args):
 
     print(f"Found dynamic loader: {ld_file}")
 
-    run_command(["patchelf", "--set-rpath", str(libs_path), str(binary_path)])
-    print(f"Set RPATH of {binary_path} to {libs_path}")
+    set_rpath(binary_path, libs_path)
+    set_interpreter(binary_path, ld_file)
 
-    run_command(["patchelf", "--set-interpreter", str(ld_file), str(binary_path)])
-    print(f"Set interpreter of {binary_path} to {ld_file}")
+    patched_libraries = []
+    failed_libraries = []
+    if target_only:
+        print("Skipped shared-library RPATH patching because --target-only was set")
+    else:
+        for lib_file in sorted(libs_path.iterdir(), key=lambda item: item.name):
+            if not is_patchable_shared_object(lib_file):
+                continue
 
-    for lib_file in libs_path.iterdir():
-        if not is_patchable_shared_object(lib_file):
-            continue
+            lib_path = lib_file.absolute()
+            if set_rpath(lib_path, libs_path, fatal=False):
+                patched_libraries.append(lib_path)
+            else:
+                failed_libraries.append(lib_path)
 
-        lib_path = str(lib_file.absolute())
-        try:
-            run_command(["patchelf", "--set-rpath", str(libs_path), lib_path])
-            print(f"Set RPATH of {lib_path} to {libs_path}")
-        except Exception as exc:
-            print(f"Warning: Failed to set RPATH for {lib_path}: {exc}")
+    print("Patchelf summary:")
+    print(f"  target binary RPATH: {binary_path} -> {libs_path}")
+    print(f"  target binary interpreter: {binary_path} -> {ld_file}")
+    if target_only:
+        print("  shared libraries: skipped (--target-only)")
+    elif patched_libraries:
+        print("  shared libraries with RPATH patched:")
+        for lib_path in patched_libraries:
+            print(f"    {lib_path}")
+    else:
+        print("  shared libraries with RPATH patched: none")
 
-    print(f"Binary {binary_path} and libraries in {libs_path} patched to use libraries in {libs_path}")
+    if failed_libraries:
+        print("  shared libraries that failed RPATH patching:")
+        for lib_path in failed_libraries:
+            print(f"    {lib_path}")
+
+    print(f"Binary {binary_path} patched to use libraries in {libs_path}")
+    return {
+        "binary": str(binary_path),
+        "libs": str(libs_path),
+        "interpreter": str(ld_file),
+        "target_only": target_only,
+        "patched_libraries": [str(path) for path in patched_libraries],
+        "failed_libraries": [str(path) for path in failed_libraries],
+    }
+
+
+def patchelf(args):
+    """Patch binary and extracted libraries to use the requested runtime."""
+    patch_binary_with_runtime(args.binary, args.lib, target_only=args.target_only)
+
+
+def patch_fixed_width_bytes(data, old, new, replace_all=False):
+    if not old:
+        raise ValueError("old string must not be empty")
+    if len(new) > len(old):
+        raise ValueError("replacement must not be longer than original")
+
+    replacement = new + (b"\x00" * (len(old) - len(new)))
+    offsets = []
+    output = bytearray(data)
+    start = 0
+    while True:
+        offset = data.find(old, start)
+        if offset < 0:
+            break
+        offsets.append(offset)
+        output[offset : offset + len(old)] = replacement
+        if not replace_all:
+            break
+        start = offset + len(old)
+    return bytes(output), offsets, replacement
+
+
+def patch_string(args):
+    source = require_file(args.binary, "binary")
+    target = Path(args.out).absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    old = args.old.encode()
+    new = args.new.encode()
+    data = source.read_bytes()
+    try:
+        patched, offsets, replacement = patch_fixed_width_bytes(data, old, new, replace_all=args.all)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
+    if not offsets:
+        print(f"Error: string not found in {source}: {args.old}")
+        sys.exit(1)
+
+    target.write_bytes(patched)
+    report = {
+        "source": str(source),
+        "out": str(target),
+        "old": args.old,
+        "new": args.new,
+        "replacement_hex": replacement.hex(),
+        "offsets": offsets,
+        "patched_count": len(offsets),
+        "all": args.all,
+    }
+    print("String patch summary:")
+    for offset in offsets:
+        print(f"  offset 0x{offset:x}: {args.old!r} -> {args.new!r}")
+    print(f"Wrote patched binary to {target}")
+
+    if args.json_out:
+        json_path = Path(args.json_out).absolute()
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Wrote string patch report to {json_path}")
 
 
 def main():
@@ -746,14 +1705,26 @@ def main():
 
     if args.command == "get-from-container":
         get_from_container(args)
+    elif args.command == "get-from-image":
+        get_from_image(args)
+    elif args.command == "import-runtime":
+        import_runtime(args)
+    elif args.command == "run-local":
+        run_local(args)
     elif args.command == "get-debuginfo":
         get_debuginfo(args)
     elif args.command == "get-source":
         get_source(args)
+    elif args.command == "symbol-report":
+        symbol_report(args)
     elif args.command == "gdb-setup":
         gdb_setup(args)
     elif args.command == "patchelf":
         patchelf(args)
+    elif args.command == "patch-string":
+        patch_string(args)
+    elif args.command == "self-check":
+        self_check(args)
     else:
         parser.print_help()
 
